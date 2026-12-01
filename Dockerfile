@@ -21,7 +21,7 @@ ARG APP_VERSION="development version"
 
 LABEL org.opencontainers.image.title="example-web-app" \
       org.opencontainers.image.description="Hello world Streamlit application" \
-      org.opencontainers.image.source="https://github.com/kakarukeys/example-web-app" \
+      org.opencontainers.image.source="https://gitlab.com/sandbox-demo/example-web-app" \
       org.opencontainers.image.version="${APP_VERSION}"
 
 ENV HOME="/tmp" \

@@ -1,0 +1,143 @@
+stages:
+  - checks
+  - publish
+  - release
+
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+variables:
+  AWS_REGION: ap-southeast-1
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  POETRY_VIRTUALENVS_IN_PROJECT: "true"
+
+default:
+  interruptible: true
+
+.python:
+  image: python:3.14-slim-trixie
+  before_script:
+    - pip install poetry==2.5.1
+    - poetry install --no-interaction
+  cache:
+    key:
+      files:
+        - poetry.lock
+    paths:
+      - .venv
+
+lint:
+  extends: .python
+  stage: checks
+  script:
+    - poetry run flake8 app tests
+
+typecheck:
+  extends: .python
+  stage: checks
+  script:
+    - poetry run mypy .
+
+test:
+  extends: .python
+  stage: checks
+  script:
+    - poetry run pytest -q
+
+metadata:
+  stage: checks
+  image: python:3.14-slim-trixie
+  script:
+    - pip install poetry==2.5.1
+    - image_name=$(poetry version | cut -d' ' -f1)
+    - image_tag="$(poetry version --short)-build${CI_PIPELINE_IID}"
+    - printf 'IMAGE_NAME=%s\nIMAGE_TAG=%s\n' "$image_name" "$image_tag" | tee metadata.env
+  artifacts:
+    reports:
+      dotenv: metadata.env
+
+publish:
+  stage: publish
+  image: docker:29-cli
+  services:
+    - name: docker:29-dind
+      alias: docker
+  interruptible: false
+  needs:
+    - metadata
+    - lint
+    - typecheck
+    - test
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  variables:
+    # The CLI image's entrypoint then sets DOCKER_HOST=tcp://docker:2376 and the
+    # TLS variables; /certs/client is shared with the dind service by the runner.
+    DOCKER_TLS_CERTDIR: "/certs"
+  id_tokens:
+    AWS_ID_TOKEN:
+      aud: https://gitlab.com
+  script:
+    - apk add --no-cache aws-cli
+    - >
+      creds=$(aws sts assume-role-with-web-identity
+      --role-arn "$BUILD_ROLE_ARN"
+      --role-session-name "gitlab-${CI_PIPELINE_ID}-${CI_JOB_ID}"
+      --web-identity-token "$AWS_ID_TOKEN"
+      --duration-seconds 3600
+      --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]'
+      --output text)
+    - export $(printf 'AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s AWS_SESSION_TOKEN=%s' $creds)
+    - registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
+    - aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$registry"
+    - docker run --privileged --rm tonistiigi/binfmt --install arm64
+    - docker buildx create --name multiarch --driver docker-container --use
+    - >
+      docker buildx build
+      --platform linux/amd64,linux/arm64
+      --push
+      --build-arg APP_VERSION="$IMAGE_TAG"
+      --label "org.opencontainers.image.revision=$CI_COMMIT_SHA"
+      --tag "$registry/$IMAGE_NAME:$CI_COMMIT_SHA"
+      --tag "$registry/$IMAGE_NAME:$IMAGE_TAG"
+      --tag "$registry/$IMAGE_NAME:latest"
+      --cache-from "type=registry,ref=$registry/$IMAGE_NAME:buildcache"
+      --cache-to "type=registry,ref=$registry/$IMAGE_NAME:buildcache,mode=max"
+      .
+    - printf 'IMAGE_NAME=%s\nIMAGE_TAG=%s\n' "$IMAGE_NAME" "$IMAGE_TAG" > publish.env
+  artifacts:
+    reports:
+      dotenv: publish.env
+
+release:
+  stage: release
+  image: alpine:3.24
+  interruptible: false
+  needs:
+    - publish
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - apk add --no-cache curl
+    - git_tag="v${IMAGE_TAG}"
+    - |
+      status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+        --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/repository/tags/$git_tag")
+      if [ "$status" = "200" ]; then
+        echo "tag ${git_tag} already exists"
+        exit 0
+      fi
+    - >
+      curl --fail --silent --show-error --request POST
+      --header "JOB-TOKEN: $CI_JOB_TOKEN"
+      --data-urlencode "tag_name=$git_tag"
+      --data-urlencode "ref=$CI_COMMIT_SHA"
+      --data-urlencode "tag_message=tagged by GitLab CI ${git_tag}"
+      --data-urlencode "name=$git_tag"
+      --data-urlencode "description=Container image ${IMAGE_NAME}:${IMAGE_TAG}"
+      "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases"

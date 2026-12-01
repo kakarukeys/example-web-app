@@ -1,6 +1,6 @@
 # Example Web App
 
-A hello world [Streamlit](https://streamlit.io) application, packaged as a Docker image and published to Amazon ECR by GitHub Actions.
+A hello world [Streamlit](https://streamlit.io) application, packaged as a Docker image and published to Amazon ECR by GitLab CI.
 
 ### Requirements
 
@@ -13,7 +13,7 @@ A hello world [Streamlit](https://streamlit.io) application, packaged as a Docke
 1. Clone the project,
 
 ```sh
-git clone git@github.com:kakarukeys/example-web-app.git
+git clone git@gitlab.com:sandbox-demo/example-web-app.git
 cd example-web-app
 ```
 
@@ -67,7 +67,7 @@ docker run --rm --read-only --publish 8501:8501 example-web-app:local
 
 ## Versioning
 
-The version has a single source of truth in the code: `version` under `[project]` in `pyproject.toml`. Nothing else stores it. The image name and tag, the `APP_VERSION` build argument and the `v<version>-build<run>` git tag are all derived from it at build time by CI (`poetry version --short`), so bumping is a one-line change in one file.
+The version has a single source of truth in the code: `version` under `[project]` in `pyproject.toml`. Nothing else stores it. The image name and tag, the `APP_VERSION` build argument and the `v<version>-build<pipeline IID>` git tag are all derived from it at build time by CI (`poetry version --short`), so bumping is a one-line change in one file.
 
 Use Poetry, which rewrites `pyproject.toml`:
 
@@ -80,9 +80,9 @@ poetry version major   # 0.1.0 -> 1.0.0
 Both of these are acceptable practices:
 
 * bump when the coders start to open a new chapter — the version marks the start of a body of work, and every image built along the way carries it;
-* bump when the coders are about to cut a new release — the version marks the finished increment, and the bump lands in the commit or pull request that prepares the release.
+* bump when the coders are about to cut a new release — the version marks the finished increment, and the bump lands in the commit or merge request that prepares the release.
 
-Because image tags also include the CI run number (`<version>-build<run number>`), several builds of the same version remain distinct.
+Because image tags also include the pipeline IID (`<version>-build<pipeline IID>`), several builds of the same version remain distinct.
 
 ## Project Structure
 
@@ -94,7 +94,7 @@ Because image tags also include the CI run number (`<version>-build<run number>`
 ├── .flake8                                     # flake8 configuration
 ├── mypy.ini                                    # mypy configuration
 ├── pytest.ini                                  # pytest configuration
-├── .github/workflows/build.yaml                # Lint, type check, test, build and publish
+├── .gitlab-ci.yml                              # Lint, type check, test, build and publish
 ├── Dockerfile                                  # Container definition
 ├── poetry.lock                                 # Python dependencies lock file
 ├── pyproject.toml                              # Python dependencies
@@ -103,30 +103,30 @@ Because image tags also include the CI run number (`<version>-build<run number>`
 
 ## Continuous Integration
 
-`.github/workflows/build.yaml` runs three checks in parallel on every push and pull request, and publishes an image only when all three pass. They are one job, `checks`, fanned out by `strategy.matrix`, so the Python/Poetry/cache setup is written once and each leg adds only its command:
+`.gitlab-ci.yml` runs three checks in parallel on every push and merge request, and publishes an image only when all three pass. They extend one hidden `.python` job, so the Python/Poetry/cache setup is written once and each job adds only its command:
 
 | Job | Runs |
 |---|---|
-| `checks` — `Lint` | `poetry run flake8 app tests` |
-| `checks` — `Type check` | `poetry run mypy .` |
-| `checks` — `Test` | `poetry run pytest -q` |
-| `post-build` | `git tag` and push, after `publish` |
+| `lint` | `poetry run flake8 app tests` |
+| `typecheck` | `poetry run mypy .` |
+| `test` | `poetry run pytest -q` |
+| `release` | tag the built commit, after `publish` |
 
-* **pull request** — the three checks only (superseded runs are cancelled); no image is built, nothing is published;
-* **push to `main`** — the three checks, then `publish` (needs `checks`): builds `linux/amd64` and `linux/arm64` and pushes the manifest list to Amazon ECR:
+* **merge request** — the three checks only (superseded runs are cancelled); no image is built, nothing is published;
+* **push to `main`** — the three checks, then `publish` (needs the checks): builds `linux/amd64` and `linux/arm64` and pushes the manifest list to Amazon ECR:
 
 ```
-<registry>/<project name>:<github sha>                  # immutable, one per commit
-<registry>/<project name>:<version>-build<run number>  # project version + build number
+<registry>/<project name>:<commit sha>                  # immutable, one per commit
+<registry>/<project name>:<version>-build<pipeline iid> # project version + build number
 <registry>/<project name>:latest
 ```
 
-A final `post-build` job then pushes the matching git tag `v<version>-build<run number>` for the built commit, skipping it when a re-run already created that tag.
+A final `release` job then creates the matching git tag `v<version>-build<pipeline iid>` for the built commit, skipping it when a re-run already created that tag.
 
 ### Repository configuration
 
 | Kind | Name | Value |
 |---|---|---|
-| variable | `BUILD_ROLE_ARN` | IAM role assumed through GitHub OIDC (needs ECR push rights) |
+| variable | `BUILD_ROLE_ARN` | IAM role assumed through GitLab OIDC (needs ECR push rights) |
 
-`AWS_REGION` is fixed in the workflow's `env:` block, and the registry, repository name and image tag are derived at run time. Pull request runs need no configuration — `publish` and `post-build` are skipped, so only the `checks` job's Python environment is set up.
+`AWS_REGION` is fixed in the pipeline's `variables:` block, and the registry, repository name and image tag are derived at run time. Merge request pipelines need no configuration — `publish` and `release` are skipped, so only the checks' Python environment is set up.
